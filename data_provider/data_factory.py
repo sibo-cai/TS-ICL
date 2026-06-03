@@ -26,7 +26,7 @@ class IndexedDataset(Dataset):
         return getattr(self.dataset, name)
 
 
-def _make_loader(args, data_set, flag, batch_size, shuffle_flag, drop_last):
+def _make_loader(args, data_set, flag, batch_size, shuffle_flag, drop_last, use_prefetch=True):
     sampler = None
     if getattr(args, 'distributed', False):
         if flag == 'test':
@@ -48,7 +48,7 @@ def _make_loader(args, data_set, flag, batch_size, shuffle_flag, drop_last):
         'pin_memory': args.use_gpu,
         'sampler': sampler,
     }
-    if args.num_workers > 0:
+    if use_prefetch and args.num_workers > 0:
         loader_args['persistent_workers'] = True
         loader_args['prefetch_factor'] = 4
 
@@ -59,7 +59,7 @@ def _make_loader(args, data_set, flag, batch_size, shuffle_flag, drop_last):
 def data_provider(args, flag):
     Data = data_dict[args.data]
 
-    shuffle_flag = True if flag == 'train' else False
+    shuffle_flag = False if (flag == 'test' or flag == 'TEST') else True
     drop_last = False
     batch_size = args.batch_size
 
@@ -69,7 +69,7 @@ def data_provider(args, flag):
         for f in sorted(glob.glob(f"{args.root_path}/*_{flag}.npy")):
             f = os.path.basename(f)
             terms = f.split('_')
-            if len(terms) != 5:
+            if len(terms) < 5:
                 raise ValueError(f'Invalid file name: {f}')
             n_samples = int(terms[2])
             single_eval_pos = int(terms[3])
@@ -115,7 +115,10 @@ def data_provider(args, flag):
                         test_n_day=args.test_n_day,
                         day_mode=args.ygtrip_day_mode,
                     )
-                    data_loader, sampler = _make_loader(args, data_set, flag, batch_size, shuffle_flag, drop_last)
+                    data_loader, sampler = _make_loader(
+                        args, data_set, flag, batch_size, shuffle_flag, drop_last,
+                        use_prefetch=getattr(args, 'distributed', False)
+                    )
                     data_loader_list.append([data_loader, args.train_n_day+1, args.train_n_day, sampler])
     else:
         raise ValueError('Unsupported dataset type')
