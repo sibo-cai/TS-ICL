@@ -1,7 +1,15 @@
 import argparse
 import os
+import random
+import socket
+import time
+
+import numpy as np
 import torch
 import torch.backends
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
 # from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
 # from exp.exp_imputation import Exp_Imputation
 # from exp.exp_short_term_forecasting import Exp_Short_Term_Forecast
@@ -9,16 +17,9 @@ import torch.backends
 # from exp.exp_classification import Exp_Classification
 from exp.exp_tsicl import Exp_tsicl
 from utils.print_args import print_args
-import random
-import numpy as np
-import time
 
-if __name__ == '__main__':
-    fix_seed = 2026
-    random.seed(fix_seed)
-    torch.manual_seed(fix_seed)
-    np.random.seed(fix_seed)
 
+def get_args():
     parser = argparse.ArgumentParser(description='TS-ICL')
 
     # basic config
@@ -105,7 +106,7 @@ if __name__ == '__main__':
     parser.add_argument('--gpu', type=int, default=0, help='gpu')
     parser.add_argument('--gpu_type', type=str, default='cuda', help='gpu type')  # cuda or mps
     parser.add_argument('--use_multi_gpu', action='store_true', help='use multiple gpus', default=False)
-    parser.add_argument('--devices', type=str, default='0,1,2,3', help='device ids of multile gpus')
+    parser.add_argument('--devices', type=str, default='', help='device ids of multile gpus')
 
     # de-stationary projector params
     parser.add_argument('--p_hidden_dims', type=int, nargs='+', default=[128, 128],
@@ -168,27 +169,93 @@ if __name__ == '__main__':
     parser.add_argument('--ygtrip_data_id', type=str, default="xx_xx_xx", help='data id')
     parser.add_argument('--ygtrip_day_mode', type=str, default="all", help='all, weekday, workday')
 
-    args = parser.parse_args()
-    if torch.cuda.is_available():
-        args.use_gpu = True
-        args.device = torch.device('cuda:{}'.format(args.gpu))
-        print('Using GPU')
-    else:
-        if hasattr(torch.backends, "mps"):
-            args.device = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
-        else:
-            args.device = torch.device("cpu")
-        print('Using cpu or mps')
+    return parser.parse_args()
 
-    if args.use_gpu and args.use_multi_gpu:
+
+def fix_random_seed(seed=2026):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+
+def find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('', 0))
+        return sock.getsockname()[1]
+
+
+def prepare_multi_gpu(args):
+    if args.devices:
         args.devices = args.devices.replace(' ', '')
-        device_ids = args.devices.split(',')
-        args.device_ids = [int(id_) for id_ in device_ids]
-        args.gpu = args.device_ids[0]
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.devices
+        world_size = len(args.devices.split(','))
+    else:
+        world_size = torch.cuda.device_count()
+        args.devices = ','.join(str(i) for i in range(world_size))
 
-    print('Args in experiment:')
-    print_args(args)
+    visible_count = torch.cuda.device_count()
+    if visible_count < world_size:
+        raise ValueError('Requested devices {}, but only {} CUDA devices are visible.'.format(args.devices, visible_count))
 
+    if world_size <= 1:
+        raise ValueError('Multi GPU training requires at least 2 visible CUDA devices.')
+
+    os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
+    os.environ.setdefault('MASTER_PORT', str(find_free_port()))
+    args.world_size = world_size
+    args.device_ids = list(range(world_size))
+
+
+def build_setting(args, ii):
+    setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
+        args.task_name,
+        args.model_id,
+        args.model,
+        args.data,
+        args.features,
+        args.seq_len,
+        args.label_len,
+        args.pred_len,
+        args.d_model,
+        args.n_heads,
+        args.e_layers,
+        args.d_layers,
+        args.d_ff,
+        args.expand,
+        args.d_conv,
+        args.factor,
+        args.embed,
+        args.distil,
+        args.des, ii)
+    return setting
+
+
+def build_test_setting(args, ii):
+    setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
+        args.task_name,
+        args.model_id,
+        args.model,
+        # args.data,
+        'tsicl',
+        args.features,
+        args.seq_len,
+        args.label_len,
+        args.pred_len,
+        args.d_model,
+        args.n_heads,
+        args.e_layers,
+        args.d_layers,
+        args.d_ff,
+        args.expand,
+        args.d_conv,
+        args.factor,
+        args.embed,
+        args.distil,
+        args.des, ii)
+    return setting
+
+
+def run_experiment(args):
     # if args.task_name == 'long_term_forecast':
     #     Exp = Exp_Long_Term_Forecast
     # elif args.task_name == 'short_term_forecast':
@@ -206,68 +273,32 @@ if __name__ == '__main__':
 
     if args.is_training:
         for ii in range(args.itr):
-            # setting record of experiments
             exp = Exp(args)  # set experiments
-            setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-                args.task_name,
-                args.model_id,
-                args.model,
-                args.data,
-                args.features,
-                args.seq_len,
-                args.label_len,
-                args.pred_len,
-                args.d_model,
-                args.n_heads,
-                args.e_layers,
-                args.d_layers,
-                args.d_ff,
-                args.expand,
-                args.d_conv,
-                args.factor,
-                args.embed,
-                args.distil,
-                args.des, ii)
+            setting = build_setting(args, ii)
 
-            print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
+            if args.is_main_process:
+                print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
             start_time = time.time()
             exp.train(setting)
             end_time = time.time()
             run_time = end_time - start_time
-            print("Total training time：%f" % run_time)
+            if args.is_main_process:
+                print("Total training time: {:.4f}".format(run_time))
 
-            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+            if args.is_main_process:
+                print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
             exp.test(setting)
             if args.gpu_type == 'mps':
                 torch.backends.mps.empty_cache()
-            elif args.gpu_type == 'cuda':
+            elif args.gpu_type == 'cuda' and torch.cuda.is_available():
                 torch.cuda.empty_cache()
     else:
         exp = Exp(args)  # set experiments
         ii = 0
-        setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-            args.task_name,
-            args.model_id,
-            args.model,
-            # args.data,
-            'tsicl',
-            args.features,
-            args.seq_len,
-            args.label_len,
-            args.pred_len,
-            args.d_model,
-            args.n_heads,
-            args.e_layers,
-            args.d_layers,
-            args.d_ff,
-            args.expand,
-            args.d_conv,
-            args.factor,
-            args.embed,
-            args.distil,
-            args.des, ii)
+        setting = build_test_setting(args, ii)
 
-        print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+        if args.is_main_process:
+            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
         if args.ygtrip_pred:
             exp.test_ygtrip(setting)
         else:
@@ -282,5 +313,72 @@ if __name__ == '__main__':
         #
         if args.gpu_type == 'mps':
             torch.backends.mps.empty_cache()
-        elif args.gpu_type == 'cuda':
+        elif args.gpu_type == 'cuda' and torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def main_worker(local_rank, world_size, args):
+    fix_random_seed()
+
+    args.local_rank = local_rank
+    args.rank = local_rank if world_size > 1 else 0
+    args.world_size = world_size
+    args.distributed = args.use_multi_gpu and world_size > 1
+    args.is_main_process = args.rank == 0
+
+    if torch.cuda.is_available():
+        args.use_gpu = True
+        if args.distributed:
+            args.gpu = local_rank
+            torch.cuda.set_device(local_rank)
+        args.device = torch.device('cuda:{}'.format(args.gpu))
+        if args.is_main_process:
+            print('Using GPU')
+    else:
+        args.use_multi_gpu = False
+        args.distributed = False
+        if hasattr(torch.backends, "mps"):
+            args.device = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
+        else:
+            args.device = torch.device("cpu")
+        if args.is_main_process:
+            print('Using cpu or mps')
+
+    if args.distributed:
+        backend = 'gloo' if os.name == 'nt' else 'nccl'
+        dist.init_process_group(
+            backend=backend,
+            init_method='env://',
+            world_size=world_size,
+            rank=local_rank
+        )
+
+    if args.is_main_process:
+        print('Args in experiment:')
+        print_args(args)
+
+    try:
+        run_experiment(args)
+    finally:
+        if args.distributed:
+            dist.destroy_process_group()
+
+
+def main():
+    args = get_args()
+
+    if args.use_multi_gpu:
+        prepare_multi_gpu(args)
+        if not torch.cuda.is_available():
+            raise ValueError('Multi GPU mode requires CUDA.')
+        mp.spawn(main_worker, nprocs=args.world_size, args=(args.world_size, args))
+    else:
+        args.world_size = 1
+        args.device_ids = [args.gpu]
+        if not args.devices:
+            args.devices = str(args.gpu)
+        main_worker(args.gpu, 1, args)
+
+
+if __name__ == '__main__':
+    main()

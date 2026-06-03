@@ -4,8 +4,10 @@ from utils.tools import EarlyStopping, adjust_learning_rate, visual
 from utils.metrics import metric
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 from torch import optim
 from torch.optim import lr_scheduler
+from torch.nn.parallel import DistributedDataParallel as DDP
 import os
 import time
 import warnings
@@ -24,9 +26,93 @@ class Exp_tsicl(Exp_Basic):
     def _build_model(self):
         model = self.model_dict[self.args.model].Model(self.args).float()
 
-        if self.args.use_multi_gpu and self.args.use_gpu:
-            model = nn.DataParallel(model, device_ids=self.args.device_ids)
+        if getattr(self.args, 'distributed', False) and self.args.use_gpu:
+            model = model.to(self.device)
+            model = DDP(model, device_ids=[self.args.local_rank], output_device=self.args.local_rank)
         return model
+
+    @property
+    def is_distributed(self):
+        return getattr(self.args, 'distributed', False)
+
+    @property
+    def is_main_process(self):
+        return getattr(self.args, 'is_main_process', True)
+
+    @property
+    def model_module(self):
+        return self.model.module if hasattr(self.model, 'module') else self.model
+
+    def _print(self, *args, **kwargs):
+        if self.is_main_process:
+            print(*args, **kwargs)
+
+    def _load_model(self, model_path):
+        state_dict = torch.load(model_path, map_location=self.device)
+        if any(k.startswith('module.') for k in state_dict.keys()):
+            state_dict = {k.replace('module.', '', 1): v for k, v in state_dict.items()}
+        self.model_module.load_state_dict(state_dict)
+
+    def _sync_loss(self, total_loss):
+        if len(total_loss) == 0:
+            loss_sum = torch.tensor(0.0, device=self.device)
+            loss_count = torch.tensor(0.0, device=self.device)
+        else:
+            loss_sum = torch.tensor(np.sum(total_loss), device=self.device)
+            loss_count = torch.tensor(len(total_loss), device=self.device, dtype=torch.float32)
+
+        if self.is_distributed:
+            dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(loss_count, op=dist.ReduceOp.SUM)
+
+        return (loss_sum / torch.clamp(loss_count, min=1.0)).item()
+
+    def _sync_early_stop(self, early_stop):
+        if self.is_distributed:
+            early_stop_tensor = torch.tensor(1 if early_stop else 0, device=self.device)
+            dist.broadcast(early_stop_tensor, src=0)
+            early_stop = bool(early_stop_tensor.item())
+        return early_stop
+
+    def _barrier(self):
+        if self.is_distributed:
+            dist.barrier()
+
+    def _parse_test_batch(self, batch, start_index):
+        if len(batch) == 3:
+            batch_index, batch_x, batch_y = batch
+            batch_index = batch_index.cpu().numpy()
+        else:
+            batch_x, batch_y = batch
+            batch_index = np.arange(start_index, start_index + batch_x.shape[0])
+        return batch_index, batch_x, batch_y
+
+    def _gather_predictions(self, pred_items):
+        if self.is_distributed:
+            gather_items = [None for _ in range(self.args.world_size)]
+            dist.all_gather_object(gather_items, pred_items)
+            if not self.is_main_process:
+                return None, None
+            pred_items = []
+            for rank_items in gather_items:
+                pred_items.extend(rank_items)
+
+        if len(pred_items) == 0:
+            return None, None
+
+        pred_items = sorted(pred_items, key=lambda x: (x[0], x[1]))
+        unique_items = []
+        seen = set()
+        for item in pred_items:
+            key = (item[0], item[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_items.append(item)
+
+        preds = np.concatenate([x[2] for x in unique_items], axis=0)
+        trues = np.concatenate([x[3] for x in unique_items], axis=0)
+        return preds, trues
 
     def _get_data(self, flag):
         data_loader_list = data_provider(self.args, flag)
@@ -122,7 +208,7 @@ class Exp_tsicl(Exp_Basic):
                     loss = criterion(pred, true)
                     total_loss.append(loss.item())
 
-        total_loss = np.average(total_loss)
+        total_loss = self._sync_loss(total_loss)
         self.model.train()
         return total_loss
 
@@ -131,11 +217,12 @@ class Exp_tsicl(Exp_Basic):
         vali_loader_list = self._get_data(flag='val')
 
         path = os.path.join(self.args.checkpoints, setting)
-        if not os.path.exists(path):
-            os.makedirs(path)
+        if self.is_main_process:
+            os.makedirs(path, exist_ok=True)
+        self._barrier()
 
         time_now = time.time()
-        early_stopping = EarlyStopping(patience=self.args.patience, verbose=True)
+        early_stopping = EarlyStopping(patience=self.args.patience, verbose=self.is_main_process)
 
         model_optim = self._select_optimizer()
         criterion = self._select_criterion()
@@ -160,8 +247,12 @@ class Exp_tsicl(Exp_Basic):
             train_loss = []
             self.model.train()
             epoch_time = time.time()
-            print("Current learning rate: {:.7f}".format(model_optim.param_groups[0]['lr']))
-            for train_loader_i, train_loader_items in enumerate(tqdm(train_loader_list, desc='training')):
+            self._print("Current learning rate: {:.7f}".format(model_optim.param_groups[0]['lr']))
+            for train_loader_items in train_loader_list:
+                if len(train_loader_items) > 3 and train_loader_items[3] is not None:
+                    train_loader_items[3].set_epoch(epoch)
+            train_iter = tqdm(train_loader_list, desc='training') if self.is_main_process else train_loader_list
+            for train_loader_i, train_loader_items in enumerate(train_iter):
                 train_loader = train_loader_items[0]
                 n_samples = train_loader_items[1]
                 single_eval_pos = train_loader_items[2]
@@ -205,42 +296,45 @@ class Exp_tsicl(Exp_Basic):
                         model_scheduler.step()
 
 
-            print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
-            train_loss = np.average(train_loss)
+            self._print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
+            train_loss = self._sync_loss(train_loss)
             vali_loss = self.vali(vali_loader_list, criterion)
 
-            epoch_train_loss.append(train_loss.item())
-            epoch_valid_loss.append(vali_loss.item())
+            epoch_train_loss.append(train_loss)
+            epoch_valid_loss.append(vali_loss)
 
-            print("Epoch: {0}, Train Loss: {1:.7f} Vali Loss: {2:.7f}".format(epoch + 1, train_loss, vali_loss))
-            early_stopping(vali_loss, self.model, path)
-            if early_stopping.early_stop:
-                print("Early stopping")
+            self._print("Epoch: {0}, Train Loss: {1:.7f} Vali Loss: {2:.7f}".format(epoch + 1, train_loss, vali_loss))
+            if self.is_main_process:
+                early_stopping(vali_loss, self.model_module, path)
+            early_stop = self._sync_early_stop(early_stopping.early_stop if self.is_main_process else False)
+            if early_stop:
+                self._print("Early stopping")
                 break
 
             # adjust lr by epoch
             if self.args.lradj != "step":
                 adjust_learning_rate(model_optim, epoch + 1, self.args)
 
-        print("Training time: {}".format(time.time() - time_now))
-        print(f"Epoch train loss: {epoch_train_loss}")
-        print(f"Epoch valid loss: {epoch_valid_loss}")
+        self._print("Training time: {}".format(time.time() - time_now))
+        self._print(f"Epoch train loss: {epoch_train_loss}")
+        self._print(f"Epoch valid loss: {epoch_valid_loss}")
         best_model_path = path + '/' + 'checkpoint.pth'
-        self.model.load_state_dict(torch.load(best_model_path))
+        self._barrier()
+        self._load_model(best_model_path)
 
         return self.model
 
     def test(self, setting, test=0):
         test_loader_list = self._get_data(flag='test')
         if test:
-            print('loading model')
-            self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
+            self._print('loading model')
+            self._load_model(os.path.join('./checkpoints/' + setting, 'checkpoint.pth'))
 
-        preds = []
-        trues = []
+        pred_items = []
         folder_path = './test_results/' + setting + '/'
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
+        if self.is_main_process:
+            os.makedirs(folder_path, exist_ok=True)
+        self._barrier()
 
         self.model.eval()
         with torch.no_grad():
@@ -248,9 +342,12 @@ class Exp_tsicl(Exp_Basic):
                 test_loader = test_loader_items[0]
                 n_samples = test_loader_items[1]
                 single_eval_pos = test_loader_items[2]
+                sample_index = 0
                 # print(f'Test loader {test_loader_i}, n_samples={n_samples}, single_eval_pos={single_eval_pos}')
                 # for i, (batch_x, batch_y) in enumerate(tqdm(test_loader, desc='testing')):
-                for i, (batch_x, batch_y) in enumerate(test_loader):
+                for i, batch in enumerate(test_loader):
+                    batch_index, batch_x, batch_y = self._parse_test_batch(batch, sample_index)
+                    sample_index += batch_x.shape[0]
                     batch_x = batch_x.float().to(self.device)
                     batch_y = batch_y.float().to(self.device)
 
@@ -273,16 +370,19 @@ class Exp_tsicl(Exp_Basic):
                     pred = outputs
                     true = batch_y
 
-                    preds.append(pred)
-                    trues.append(true)
+                    for j, index in enumerate(batch_index):
+                        pred_items.append((test_loader_i, int(index), pred[j:j+1], true[j:j+1]))
                     # if i % 20 == 0:
-                    input = batch_x.detach().cpu().numpy()
-                    gt = np.concatenate((input[0, -1, :], true[0, -1, :]), axis=0)
-                    pd = np.concatenate((input[0, -1, :], pred[0, -1, :]), axis=0)
-                    visual(gt, pd, os.path.join(folder_path, str(i) + '.pdf'))
+                    if self.is_main_process:
+                        input = batch_x.detach().cpu().numpy()
+                        gt = np.concatenate((input[0, -1, :], true[0, -1, :]), axis=0)
+                        pd = np.concatenate((input[0, -1, :], pred[0, -1, :]), axis=0)
+                        visual(gt, pd, os.path.join(folder_path, str(test_loader_i) + '_' + str(i) + '.pdf'))
 
-        preds = np.concatenate(preds, axis=0)
-        trues = np.concatenate(trues, axis=0)
+        preds, trues = self._gather_predictions(pred_items)
+        if not self.is_main_process:
+            return
+
         print('test shape:', preds.shape, trues.shape)
         preds = preds.reshape(-1, preds.shape[-2], preds.shape[-1])
         trues = trues.reshape(-1, trues.shape[-2], trues.shape[-1])
@@ -300,24 +400,27 @@ class Exp_tsicl(Exp_Basic):
 
     def test_ygtrip(self, setting):
         test_loader_list = self._get_data(flag='test')
-        print('loading model')
-        self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
+        self._print('loading model')
+        self._load_model(os.path.join('./checkpoints/' + setting, 'checkpoint.pth'))
 
-        preds = []
-        trues = []
+        pred_items = []
         folder_path = './test_ygtrip_results/' + setting + self.args.ygtrip_day_mode + self.args.ygtrip_data_id + '/'
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
+        if self.is_main_process:
+            os.makedirs(folder_path, exist_ok=True)
+        self._barrier()
 
         self.model.eval()
         with torch.no_grad():
             for test_loader_i, test_loader_items in enumerate(test_loader_list):
                 test_loader = test_loader_items[0]
+                sample_index = 0
                 # n_samples = test_loader_items[1]
                 # single_eval_pos = test_loader_items[2]
                 # print(f'Test loader {test_loader_i}, n_samples={n_samples}, single_eval_pos={single_eval_pos}')
                 # for i, (batch_x, batch_y) in enumerate(tqdm(test_loader, desc='testing')):
-                for i, (batch_x, batch_y) in enumerate(test_loader):
+                for i, batch in enumerate(test_loader):
+                    batch_index, batch_x, batch_y = self._parse_test_batch(batch, sample_index)
+                    sample_index += batch_x.shape[0]
                     # [batch, stop, day, time]
                     batch_x = batch_x.float().to(self.device)
                     batch_y = batch_y.float().to(self.device)
@@ -354,20 +457,23 @@ class Exp_tsicl(Exp_Basic):
                     pred = outputs
                     true = batch_y
 
-                    preds.append(pred)
-                    trues.append(true)
+                    for j, index in enumerate(batch_index):
+                        pred_items.append((test_loader_i, int(index), pred[j:j+1], true[j:j+1]))
                     # if i % 20 == 0:
                     # [batch, stop, day, time] -> [batch, stop, time]
                     # input = batch_x.reshape(batch_num, n_stops, batch_x.shape[-2], batch_x.shape[-1])[:,:,-1,:]
                     # input = input.detach().cpu().numpy()
                     # gt = np.concatenate((input[0, 0, :], true[0, 0, :]), axis=0)
                     # pd = np.concatenate((input[0, 0, :], pred[0, 0, :]), axis=0)
-                    gt = true[0, 0, :]
-                    pd = pred[0, 0, :]
-                    visual(gt, pd, os.path.join(folder_path, str(i) + '.pdf'))
+                    if self.is_main_process:
+                        gt = true[0, 0, :]
+                        pd = pred[0, 0, :]
+                        visual(gt, pd, os.path.join(folder_path, str(test_loader_i) + '_' + str(i) + '.pdf'))
 
-        preds = np.concatenate(preds, axis=0)
-        trues = np.concatenate(trues, axis=0)
+        preds, trues = self._gather_predictions(pred_items)
+        if not self.is_main_process:
+            return
+
         print('test shape:', preds.shape, trues.shape)
         preds = preds.reshape(-1, preds.shape[-2], preds.shape[-1])
         trues = trues.reshape(-1, trues.shape[-2], trues.shape[-1])
